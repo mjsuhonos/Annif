@@ -61,6 +61,9 @@ def test_laya_default_params(app_project):
         "limit": 20,
         "question_template": "What is the text about?",
         "laya_weight": 0.25,
+        "noul_weight": 0.0,
+        "noul_question_template": 'Is this text about "{label}"?',
+        "confidence_weight": 0.0,
         "threshold": 0.0,
         "laya_model": "multilingual",
         "laya_input_chars": 0,
@@ -820,6 +823,49 @@ class SourceRouter(FakeRouter):
         return {"answers": answers}
 
 
+class BlendRouter(FakeRouter):
+    """FakeRouter variant that also answers noul questions ("noul_*")
+    with a fixed P(true). omit_noul simulates noul answers that carry no
+    probabilities at all."""
+
+    def __init__(
+        self, probability=0.5, noul_probability=0.8, omit_noul=False, confidence=None
+    ):
+        super().__init__(probability=probability)
+        self.noul_probability = noul_probability
+        self.omit_noul = omit_noul
+        self.confidence = confidence
+
+    def predict(self, state, questions, **kwargs):
+        self.calls.append((state, questions, kwargs))
+        answers = {}
+        for qid, question in questions.items():
+            if question["type"] == "noul":
+                if self.omit_noul:
+                    answer = {"type": "noul"}
+                else:
+                    answer = {
+                        "type": "noul",
+                        "noul": self.noul_probability,
+                        "probabilities": {
+                            "true": self.noul_probability,
+                            "false": 1.0 - self.noul_probability,
+                        },
+                    }
+                answers[qid] = answer
+            else:
+                options = list(question["criteria"])
+                answer = {
+                    "type": "choice",
+                    "choice": options[0],
+                    "probabilities": {o: self.probability for o in options},
+                }
+                if self.confidence is not None:
+                    answer["answer_confidence"] = self.confidence
+                answers[qid] = answer
+        return {"answers": answers}
+
+
 def _two_source_batches(app_project):
     """Hand-built per-source batches where dummy-en suggests 'dummy' and
     dummy-private suggests 'none', both with score 1.0."""
@@ -1147,6 +1193,249 @@ def test_laya_hyperopt_selects_weight(app_project, tmpdir):
     assert rec.lines[0].startswith("laya_weight = ")
     weight = float(rec.lines[0].split("=")[1])
     assert 0.0 <= weight <= 1.0
+
+
+def test_laya_noul_weight_zero_sends_choice_only(app_project):
+    # the default noul_weight=0 keeps the single choice question and asks
+    # no noul questions
+    backend = _make_backend(app_project, router=BlendRouter())
+    backend.suggest([Document(text="this is some text")])
+
+    assert len(backend._router.calls) == 1
+    _, questions, _ = backend._router.calls[0]
+    assert list(questions) == ["the_subject"]
+
+
+def test_laya_noul_questions_sent_in_single_call(app_project):
+    # noul_weight > 0 adds one noul question per candidate to the same
+    # predict() call, so the whole verification is one forward pass
+    backend = _make_backend(
+        app_project,
+        config_params={"noul_weight": 0.5},
+        router=BlendRouter(),
+    )
+    backend.suggest([Document(text="this is some text")])
+
+    assert len(backend._router.calls) == 1
+    _, questions, _ = backend._router.calls[0]
+    assert set(questions) == {"the_subject", "noul_0"}
+    assert questions["the_subject"]["type"] == "choice"
+    noul = questions["noul_0"]
+    assert noul["type"] == "noul"
+    assert noul["instructions"] == 'Is this text about "dummy"?'
+
+
+def test_laya_noul_blend_score(app_project):
+    # signal = beta * P_noul + (1 - beta) * P_choice, then
+    # score = w * signal + (1 - w) * source score; with w=0.5, beta=0.5,
+    # P_choice=0.2, P_noul=0.8, source=1.0: signal=0.5, score=0.75
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 0.5, "noul_weight": 0.5},
+        router=BlendRouter(probability=0.2, noul_probability=0.8),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert len(hits) == 1
+    assert hits[0].score == pytest.approx(0.75)
+
+
+def test_laya_noul_weight_one_uses_noul_only(app_project):
+    # noul_weight=1.0 makes the noul P(true) the whole Laya signal
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 1.0, "noul_weight": 1.0},
+        router=BlendRouter(probability=0.2, noul_probability=0.8),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.8)
+
+
+def test_laya_noul_missing_answer_falls_back_to_choice(app_project):
+    # a noul answer without probabilities leaves the choice probability
+    # as the whole signal: w=1.0, beta=0.5, P_choice=0.2 -> 0.2
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 1.0, "noul_weight": 0.5},
+        router=BlendRouter(probability=0.2, omit_noul=True),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.2)
+
+
+def test_laya_train_row_noul_questions_and_gold(app_project):
+    # unit test of _train_row with noul_weight>0: the row carries one noul
+    # question per candidate, with gold P(true) 1.0 for the gold
+    # candidate and 0.0 for the non-gold one
+    from annif.corpus.types import SubjectSet
+
+    backend = _make_backend(app_project, config_params={"noul_weight": 0.5})
+    params = backend._get_backend_params(None)
+    sources = annif.util.parse_sources(params["sources"])
+
+    dummy_id = app_project.subjects.by_uri("http://example.org/dummy")
+    none_id = app_project.subjects.by_uri("http://example.org/none")
+    merged = SuggestionBatch.from_sequence(
+        [
+            [
+                SubjectSuggestion(subject_id=dummy_id, score=1.0),
+                SubjectSuggestion(subject_id=none_id, score=0.5),
+            ]
+        ],
+        app_project.subjects,
+    )
+    doc = Document(text="some text", subject_set=SubjectSet([dummy_id]))
+
+    row = backend._train_row(doc, 0, merged[0], sources, params, None, None, None)
+    assert set(row["questions"]) == {"the_subject", "noul_0", "noul_1"}
+    assert row["questions"]["noul_0"]["type"] == "noul"
+    assert row["questions"]["noul_0"]["instructions"] == 'Is this text about "dummy"?'
+    assert row["questions"]["noul_1"]["instructions"] == 'Is this text about "none"?'
+    assert row["gold"]["the_subject"]["probabilities"] == {"dummy": 1.0}
+    assert row["gold"]["noul_0"]["probabilities"] == {"true": 1.0}
+    assert row["gold"]["noul_1"]["probabilities"] == {"true": 0.0}
+
+
+def test_laya_train_row_without_noul_weight_is_choice_only(app_project):
+    # the default noul_weight=0 keeps training rows choice-only
+    from annif.corpus.types import SubjectSet
+
+    backend = _make_backend(app_project)
+    params = backend._get_backend_params(None)
+    sources = annif.util.parse_sources(params["sources"])
+
+    dummy_id = app_project.subjects.by_uri("http://example.org/dummy")
+    merged = SuggestionBatch.from_sequence(
+        [[SubjectSuggestion(subject_id=dummy_id, score=1.0)]], app_project.subjects
+    )
+    doc = Document(text="some text", subject_set=SubjectSet([dummy_id]))
+
+    row = backend._train_row(doc, 0, merged[0], sources, params, None, None, None)
+    assert set(row["questions"]) == {"the_subject"}
+    assert set(row["gold"]) == {"the_subject"}
+
+
+def test_laya_hyperopt_with_noul_recommends_two_params(app_project, tmpdir):
+    # with noul_weight>0 the optimizer also samples noul_weight (the cached
+    # answers are re-combined per trial, so this costs no inference)
+    # and its recommendation carries both config lines
+    from annif.corpus import DocumentFileTSV
+
+    tmpfile = tmpdir.join("documents.tsv")
+    tmpfile.write(
+        "text about dummy things\thttp://example.org/dummy\n"
+        "another dummy text\thttp://example.org/dummy\n"
+    )
+    corpus = DocumentFileTSV(str(tmpfile), app_project.subjects)
+
+    backend = _make_backend(
+        app_project,
+        config_params={"noul_weight": 0.5},
+        router=BlendRouter(probability=0.9, noul_probability=0.1),
+    )
+    optimizer = backend.get_hp_optimizer(corpus, "F1 score (doc avg)")
+
+    args = optimizer._prepare(1)
+    assert args["use_noul"] is True
+
+    rec = optimizer.optimize(4, 1, None)
+
+    assert len(rec.lines) == 2
+    assert rec.lines[0].startswith("laya_weight = ")
+    assert rec.lines[1].startswith("noul_weight = ")
+
+
+def test_laya_confidence_weight_zero_ignores_confidence(app_project):
+    # the default confidence_weight=0 leaves laya_weight untouched even
+    # when the answer carries answer_confidence: w=1.0, P=0.2 -> 0.2
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 1.0},
+        router=BlendRouter(probability=0.2, confidence=0.5),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.2)
+
+
+def test_laya_confidence_weight_scales_laya_weight(app_project):
+    # confidence_weight=1.0 fully modulates: w_doc = w * answer_confidence
+    # = 1.0 * 0.5 = 0.5, so score = 0.5 * 0.2 + 0.5 * 1.0 (source) = 0.6
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 1.0, "confidence_weight": 1.0},
+        router=BlendRouter(probability=0.2, confidence=0.5),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.6)
+
+
+def test_laya_confidence_weight_partial_blend(app_project):
+    # confidence_weight=0.5: w_doc = 0.5 * (1 - 0.5 + 0.5 * 0.5) = 0.375,
+    # score = 0.375 * 0.2 + 0.625 * 1.0 = 0.7
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 0.5, "confidence_weight": 0.5},
+        router=BlendRouter(probability=0.2, confidence=0.5),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.7)
+
+
+def test_laya_confidence_falls_back_to_max_option_probability(app_project):
+    # an answer without answer_confidence falls back to the highest
+    # option probability: confidence = 0.2, w_doc = 1.0 * 0.2 = 0.2,
+    # score = 0.2 * 0.2 + 0.8 * 1.0 (source) = 0.84
+    backend = _make_backend(
+        app_project,
+        config_params={"laya_weight": 1.0, "confidence_weight": 1.0},
+        router=BlendRouter(probability=0.2),
+    )
+    result = backend.suggest([Document(text="this is some text")])[0]
+
+    hits = list(result)
+    assert hits[0].score == pytest.approx(0.84)
+
+
+def test_laya_hyperopt_with_confidence_recommends_confidence_weight(
+    app_project, tmpdir
+):
+    # with confidence_weight>0 configured, the optimizer also samples
+    # confidence_weight and its recommendation carries the extra line
+    from annif.corpus import DocumentFileTSV
+
+    tmpfile = tmpdir.join("documents.tsv")
+    tmpfile.write(
+        "text about dummy things\thttp://example.org/dummy\n"
+        "another dummy text\thttp://example.org/dummy\n"
+    )
+    corpus = DocumentFileTSV(str(tmpfile), app_project.subjects)
+
+    backend = _make_backend(
+        app_project,
+        config_params={"confidence_weight": 0.5},
+        router=BlendRouter(probability=0.9, confidence=0.8),
+    )
+    optimizer = backend.get_hp_optimizer(corpus, "F1 score (doc avg)")
+
+    args = optimizer._prepare(1)
+    assert args["use_confidence"] is True
+
+    rec = optimizer.optimize(4, 1, None)
+
+    assert len(rec.lines) == 2
+    assert rec.lines[0].startswith("laya_weight = ")
+    assert rec.lines[1].startswith("confidence_weight = ")
 
 
 def test_get_backend_laya():

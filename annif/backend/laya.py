@@ -6,8 +6,14 @@ Like the plain ensemble backend it merges the suggestions of the
 configured source projects, but instead of returning the merged scores
 as-is, it asks Laya one "choice" question per document ("What is the
 text about?") with the candidate subjects as options, and blends each
-option probability with the candidate's source score. The pipeline is
-zero-shot by default; ``annif train`` can fine-tune the checkpoint on a
+option probability with the candidate's source score. With
+``noul_weight > 0`` it additionally asks one "noul" (yes/no) question per
+candidate in the same single forward pass, and blends the two Laya
+signals: ``signal = noul_weight * P_noul + (1 - noul_weight) * P_choice``.
+With ``confidence_weight > 0`` the per-document Laya weight is softly
+scaled by Laya's own ``answer_confidence`` (never gating anything out).
+The pipeline is zero-shot by default; ``annif train`` can fine-tune the
+checkpoint on a
 labeled corpus with Laya's own training recipe (``laya.train``), after
 which the fine-tuned checkpoint is used automatically.
 
@@ -89,30 +95,40 @@ if TYPE_CHECKING:
 
 class LayaHPObjective(hyperopt.HPObjective):
     """Objective of the laya hyperparameter optimizer: samples
-    laya_weight values and re-combines the Laya answers cached by
-    _prepare() exactly like the backend does at suggest time - at the
-    configured limit and threshold - so trials need no model
-    inference."""
+    laya_weight values (plus noul_weight when noul questions are
+    enabled, and confidence_weight when confidence modulation is
+    enabled) and re-combines the Laya answers cached by _prepare()
+    exactly like the backend does at suggest time - at the configured
+    limit and threshold - so trials need no model inference."""
 
     @classmethod
     def objective(cls, trial: Trial, args) -> float:
         laya_weight = trial.suggest_float("laya_weight", 0.0, 1.0)
+        noul_weight = (
+            trial.suggest_float("noul_weight", 0.0, 1.0) if args["use_noul"] else 0.0
+        )
+        confidence_weight = (
+            trial.suggest_float("confidence_weight", 0.0, 1.0)
+            if args["use_confidence"]
+            else 0.0
+        )
         limit = args["limit"]
         threshold = args["threshold"]
 
         eval_batch = annif.eval.EvaluationBatch(args["subject_index"])
         for verified, gold_batch in zip(args["verified_batches"], args["gold_batches"]):
             rescored_results = []
-            for pairs, _status in verified:
+            for triples, _status, confidence in verified:
+                weight = LayaBackend._effective_weight(
+                    laya_weight, confidence, confidence_weight
+                )
                 suggestions = []
-                for suggestion, probability in pairs:
-                    if probability is None:
+                for suggestion, choice_p, noul_p in triples:
+                    signal = LayaBackend._blend_signals(choice_p, noul_p, noul_weight)
+                    if signal is None:
                         score = suggestion.score
                     else:
-                        score = (
-                            laya_weight * probability
-                            + (1.0 - laya_weight) * suggestion.score
-                        )
+                        score = weight * signal + (1.0 - weight) * suggestion.score
                     suggestions.append(
                         SubjectSuggestion(subject_id=suggestion.subject_id, score=score)
                     )
@@ -128,10 +144,12 @@ class LayaHPObjective(hyperopt.HPObjective):
 
 class LayaOptimizer(hyperopt.HyperparameterOptimizer):
     """Hyperparameter optimizer for the laya backend: selects
-    laya_weight for a labeled corpus, at the limit and threshold
-    configured in the project. _prepare() runs the source merge and the
-    Laya questions once; the trials re-combine the cached answers, so
-    any number of trials costs one inference pass over the corpus.
+    laya_weight (plus noul_weight when noul_weight > 0 and
+    confidence_weight when confidence_weight > 0 are configured) for a
+    labeled corpus, at the limit and threshold configured in the
+    project. _prepare() runs the source merge and the Laya questions
+    once; the trials re-combine the cached answers, so any number of
+    trials costs one inference pass over the corpus.
     Tune the threshold with "annif optimize" instead (its grid handles
     the threshold's cliff-shaped landscape); after this optimizer moves
     the weight, re-run optimize to re-tune the threshold at the new
@@ -169,14 +187,25 @@ class LayaOptimizer(hyperopt.HyperparameterOptimizer):
             "subject_index": self._backend.project.subjects,
             "limit": int(params["limit"]),
             "threshold": float(params.get("threshold") or 0.0),
+            "use_noul": float(params.get("noul_weight") or 0.0) > 0.0,
+            "use_confidence": float(params.get("confidence_weight") or 0.0) > 0.0,
             "metric": self._metric,
         }
 
     def _postprocess(self, study: Study) -> hyperopt.HPRecommendation:
-        return hyperopt.HPRecommendation(
-            lines=["laya_weight = {:.4f}".format(study.best_params["laya_weight"])],
-            score=study.best_value,
-        )
+        lines = ["laya_weight = {:.4f}".format(study.best_params["laya_weight"])]
+        params = self._backend._get_backend_params(None)
+        if float(params.get("noul_weight") or 0.0) > 0.0:
+            lines.append(
+                "noul_weight = {:.4f}".format(study.best_params["noul_weight"])
+            )
+        if float(params.get("confidence_weight") or 0.0) > 0.0:
+            lines.append(
+                "confidence_weight = {:.4f}".format(
+                    study.best_params["confidence_weight"]
+                )
+            )
+        return hyperopt.HPRecommendation(lines=lines, score=study.best_value)
 
 
 class TrainDataWorker(annif.parallel.BaseWorker):
@@ -236,8 +265,10 @@ class TrainDataWorker(annif.parallel.BaseWorker):
 class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
     """Ensemble backend that re-scores merged suggestions with Laya by
     asking one choice question whose options are the suggested
-    subjects. With source_limit>0 the source merge itself is
-    gated per document by Laya source-choice answers (see
+    subjects, optionally complemented by one noul question per subject
+    blended in via noul_weight (see _subject_questions). With
+    source_limit>0 the source merge itself is gated per document by
+    Laya source-choice answers (see
     _merge_for_documents).
     Without training the pipeline is zero-shot; annif train fine-tunes
     the checkpoint on a labeled corpus."""
@@ -257,8 +288,21 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
         "limit": 20,
         # instruction of the choice question
         "question_template": "What is the text about?",
-        # blend weight: score = w * option_probability + (1 - w) * source
+        # blend weight: score = w * signal + (1 - w) * source
         "laya_weight": 0.25,
+        # blend of the per-subject noul P(true) answers with the choice
+        # option probability inside the Laya signal:
+        # signal = noul_weight * P_noul + (1 - noul_weight) * P_choice;
+        # 0.0 (default) asks no noul questions (pure choice, as before)
+        "noul_weight": 0.0,
+        # instruction template of each per-subject noul question;
+        # {label} is replaced with the candidate's option label
+        "noul_question_template": 'Is this text about "{label}"?',
+        # soft use of Laya's answer_confidence: the per-document Laya
+        # weight is scaled by (1 - c + c * answer_confidence), so a
+        # low-confidence answer defers to the source score; nothing is
+        # ever filtered out. 0.0 (default) ignores confidence
+        "confidence_weight": 0.0,
         # minimum returned score, applied inside the backend
         "threshold": 0.0,
         # checkpoint; set to an empty value to let Laya route by language
@@ -618,20 +662,113 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
         }
         return option_text, questions
 
+    def _noul_weight(self, params: dict[str, Any]) -> float:
+        """The noul/choice blend weight; 0.0 (default) asks no noul
+        questions at all."""
+        return float(params.get("noul_weight", self.DEFAULT_PARAMETERS["noul_weight"]))
+
+    @staticmethod
+    def _effective_weight(
+        laya_weight: float, confidence: float | None, confidence_weight: float
+    ) -> float:
+        """The per-document Laya weight after soft confidence modulation:
+        laya_weight scaled by (1 - c + c * answer_confidence). With
+        confidence_weight = 0 or a missing confidence, laya_weight is
+        returned unchanged (confidence never gates anything out)."""
+        if confidence_weight > 0.0 and confidence is not None:
+            return laya_weight * (
+                1.0 - confidence_weight + confidence_weight * confidence
+            )
+        return laya_weight
+
+    @staticmethod
+    def _blend_signals(
+        choice_p: float | None, noul_p: float | None, noul_weight: float
+    ) -> float | None:
+        """Combine the choice option probability and the per-subject noul
+        P(true) into one Laya signal; None when neither is available."""
+        if choice_p is not None and noul_p is not None:
+            return noul_weight * noul_p + (1.0 - noul_weight) * choice_p
+        if choice_p is not None:
+            return choice_p
+        return noul_p
+
+    @staticmethod
+    def _noul_probability(value: Any) -> float | None:
+        """P(true) from a noul answer: the "true" entry of its
+        probabilities dict, the bare "noul" score, or a bare number."""
+        if isinstance(value, dict):
+            probabilities = value.get("probabilities") or {}
+            prob = probabilities.get("true")
+            if prob is None:
+                prob = value.get("noul")
+        elif isinstance(value, (int, float)):
+            prob = value
+        else:
+            prob = None
+        return float(prob) if prob is not None else None
+
+    def _subject_questions(
+        self, suggestions: list[SubjectSuggestion], params: dict[str, Any]
+    ) -> tuple[
+        dict[str, SubjectSuggestion],
+        dict[str, tuple[str, SubjectSuggestion]],
+        dict[str, Any],
+    ]:
+        """Build the re-ranking questions over the candidate suggestions:
+        always the choice question "the_subject", plus one noul question
+        per candidate when noul_weight > 0. Laya answers all questions of a
+        predict() call in one forward pass, so the noul questions cost no
+        extra inference.
+
+        Returns (option_text, noul_map, questions): option_text maps each
+        choice option label to its suggestion, noul_map maps each noul
+        question key to (label, suggestion), and questions is the
+        question dict Router.predict() expects."""
+
+        option_text, choice_questions = self._choice_question(suggestions, params)
+        questions = dict(choice_questions)
+        noul_map = {}
+        if self._noul_weight(params) > 0.0:
+            template = params.get(
+                "noul_question_template",
+                self.DEFAULT_PARAMETERS["noul_question_template"],
+            )
+            for i, (label, suggestion) in enumerate(option_text.items()):
+                key = "noul_{}".format(i)
+                noul_map[key] = (label, suggestion)
+                questions[key] = {
+                    "type": "noul",
+                    "instructions": template.format(label=label),
+                }
+        return option_text, noul_map, questions
+
     def _verify_batch(
         self,
         documents: list[Document],
         merged: SuggestionBatch,
         params: dict[str, Any],
-    ) -> list[tuple[list[tuple[SubjectSuggestion, float | None]], str]]:
-        """Ask Laya to verify the merged candidates: one choice question
-        per document, options = candidate labels.
+    ) -> list[
+        tuple[
+            list[tuple[SubjectSuggestion, float | None, float | None]],
+            str,
+            float | None,
+        ]
+    ]:
+        """Ask Laya to verify the merged candidates: the choice question
+        over the candidate labels, plus one noul question per candidate
+        when noul_weight > 0 - all in one predict() call (one forward pass
+        per document).
 
-        Returns one (pairs, status) entry per document, where pairs are
-        (suggestion, probability_or_None) in source-ranking order and
-        status is "ok", "failed", "no_probabilities" or "empty".
-        Candidates with probability None keep their source score. This
-        is the expensive half of the backend (one Laya forward pass per
+        Returns one (triples, status, confidence) entry per document,
+        where triples are (suggestion, choice_probability,
+        noul_probability) in source-ranking order (either probability
+        may be None), status is "ok", "failed", "no_probabilities" or
+        "empty", and confidence is the choice answer's
+        answer_confidence (falling back to the highest option
+        probability; None when neither is available). Candidates whose
+        probabilities are None keep their source score. This is the
+        expensive half of the backend (one Laya forward pass per
         document); the hyperparameter optimizer reuses it to cache the
         answers once for all its trials."""
 
@@ -644,10 +781,12 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
             suggestions = list(result)
 
             if not suggestions:
-                verified.append(([], "empty"))
+                verified.append(([], "empty", None))
                 continue
 
-            option_text, questions = self._choice_question(suggestions, params)
+            option_text, noul_map, questions = self._subject_questions(
+                suggestions, params
+            )
 
             # laya_input_chars: the sources always see the full text,
             # only the question may use the truncated text
@@ -660,35 +799,69 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
 
             try:
                 answer = self._router.predict(text, questions, **predict_kwargs)
-                value = answer["answers"]["the_subject"]
+                answers = answer["answers"]
             except Exception as err:
                 # keep the plain ensemble scores rather than failing the
                 # whole suggestion batch
                 self.warning(
                     "Laya prediction failed, keeping original scores: {}".format(err)
                 )
-                verified.append(([(s, None) for s in suggestions], "failed"))
+                verified.append(
+                    ([(s, None, None) for s in suggestions], "failed", None)
+                )
                 continue
 
-            probabilities = value.get("probabilities")
-            if not probabilities:
+            choice_value = answers.get("the_subject")
+            probabilities = (
+                choice_value.get("probabilities")
+                if isinstance(choice_value, dict)
+                else None
+            )
+            confidence = None
+            if isinstance(choice_value, dict):
+                answer_confidence = choice_value.get("answer_confidence")
+                if answer_confidence is not None:
+                    confidence = float(answer_confidence)
+            if confidence is None and probabilities:
+                present = [p for p in probabilities.values() if p is not None]
+                if present:
+                    confidence = float(max(present))
+            noul_probabilities = {
+                key: self._noul_probability(answers.get(key)) for key in noul_map
+            }
+            if not probabilities and not any(
+                p is not None for p in noul_probabilities.values()
+            ):
                 self.debug(
                     "  no probabilities in answer, keeping {} original "
                     "score(s)".format(len(suggestions))
                 )
-                verified.append(([(s, None) for s in suggestions], "no_probabilities"))
+                verified.append(
+                    ([(s, None, None) for s in suggestions], "no_probabilities", None)
+                )
                 continue
 
-            pairs = []
+            label_to_key = {label: key for key, (label, _) in noul_map.items()}
+            triples = []
             for label, suggestion in option_text.items():
-                probability = probabilities.get(label)
-                pairs.append(
+                choice_probability = probabilities.get(label) if probabilities else None
+                noul_probability = noul_probabilities.get(label_to_key.get(label))
+                triples.append(
                     (
                         suggestion,
-                        float(probability) if probability is not None else None,
+                        (
+                            float(choice_probability)
+                            if choice_probability is not None
+                            else None
+                        ),
+                        (
+                            float(noul_probability)
+                            if noul_probability is not None
+                            else None
+                        ),
                     )
                 )
-            verified.append((pairs, "ok"))
+            verified.append((triples, "ok", confidence))
 
         return verified
 
@@ -717,30 +890,35 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
 
         verified = self._verify_batch(documents, merged, params)
 
+        noul_weight = self._noul_weight(params)
+        confidence_weight = float(
+            params.get(
+                "confidence_weight", self.DEFAULT_PARAMETERS["confidence_weight"]
+            )
+        )
         rescored_results = []
         candidates = 0
-        for pairs, status in verified:
+        for triples, status, confidence in verified:
             if status == "empty":
                 rescored_results.append([])
                 continue
 
-            candidates += len(pairs)
+            candidates += len(triples)
 
             if status in ("failed", "no_probabilities"):
                 # no usable answer: keep the source scores
-                rescored_results.append([suggestion for suggestion, _ in pairs])
+                rescored_results.append([suggestion for suggestion, _, _ in triples])
                 continue
 
+            weight = self._effective_weight(laya_weight, confidence, confidence_weight)
             new_suggestions = []
-            for suggestion, probability in pairs:
-                if probability is None:
+            for suggestion, choice_p, noul_p in triples:
+                signal = self._blend_signals(choice_p, noul_p, noul_weight)
+                if signal is None:
                     # option missing from the answer: keep the source score
                     new_suggestions.append(suggestion)
                 else:
-                    score = (
-                        laya_weight * probability
-                        + (1.0 - laya_weight) * suggestion.score
-                    )
+                    score = weight * signal + (1.0 - weight) * suggestion.score
                     new_suggestions.append(
                         SubjectSuggestion(subject_id=suggestion.subject_id, score=score)
                     )
@@ -863,7 +1041,9 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
 
         The row carries the choice question over the merged candidates
         (gold: probability 1.0 for the candidates in the document's gold
-        set). When per-document source gating is enabled
+        set), plus one noul question per candidate when noul_weight > 0
+        (gold: P(true) 1.0 for gold candidates, 0.0 otherwise). When
+        per-document source gating is enabled
         (source_questions given), it also carries the source choice
         question, with gold probability 1.0 for each source option whose
         own suggestions include a gold subject of the document and 0.0
@@ -872,7 +1052,7 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
         suggestions = list(result)
         if not suggestions:
             return None
-        option_text, choice_questions = self._choice_question(suggestions, params)
+        option_text, noul_map, questions = self._subject_questions(suggestions, params)
         gold_ids = set(doc.subject_set)
         choice_gold = {
             label: 1.0
@@ -882,8 +1062,13 @@ class LayaBackend(BaseEnsembleBackend, hyperopt.AnnifHyperoptBackend):
         if not choice_gold:
             return None
 
-        questions = dict(choice_questions)
         gold = {"the_subject": {"probabilities": choice_gold}}
+        for key, (_label, suggestion) in noul_map.items():
+            gold[key] = {
+                "probabilities": {
+                    "true": 1.0 if suggestion.subject_id in gold_ids else 0.0
+                }
+            }
         if source_questions is not None:
             questions.update(source_questions)
             label_gold = {}

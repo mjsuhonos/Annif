@@ -17,7 +17,11 @@ For each document the backend asks Laya **one choice question** —
 suggested by the configured source projects. Laya compares the
 candidates against each other and returns a probability for every
 option; each probability is blended with the candidate's original
-source score to produce its final score.
+source score to produce its final score. With `noul_weight > 0` the
+backend additionally asks **one noul (yes/no) question per candidate**
+("Is this text about \"…\"?") in the same single forward pass, and
+blends the two Laya signals: `signal = noul_weight · P_noul +
+(1 − noul_weight) · P_choice`.
 
 ```
 sources ──> [optional, source_limit>0:
@@ -30,11 +34,13 @@ sources ──> [optional, source_limit>0:
        weighted merge (top-`limit` candidates)
               │
               ▼
-       one Laya choice question per document
-       (options = candidate labels)
+       one Laya call per document (one forward pass):
+       choice question over the candidate labels
+       + [optional, noul_weight>0: one noul question per candidate]
               │
               ▼
-       score = laya_weight · P(option)
+       signal = noul_weight · P_noul + (1 − noul_weight) · P_choice
+       score = laya_weight · signal
              + (1 - laya_weight) · source score
               │
               ▼
@@ -59,7 +65,12 @@ sources                   (required) source projects "id1:w1,id2:..." — static
 limit                     20        choice-question option pool and output cap (subjects)
 question_template         "What is the text about?"
                                     instruction of the per-document choice question
-laya_weight               0.25      rerank blend: score = w·P(option) + (1−w)·source score
+laya_weight               0.25      rerank blend: score = w·signal + (1−w)·source score
+noul_weight                 0.0       blend of per-candidate noul P(true) into the Laya signal (0 = choice only)
+noul_question_template    'Is this text about "{label}"?'
+                                    instruction of each per-candidate noul question
+confidence_weight         0.0       soft use of Laya's answer_confidence: scales the per-document
+                                    laya_weight (0 = ignore confidence)
 threshold                 0.0       minimum returned score, applied inside the backend
 laya_model                "multilingual"
                                     checkpoint; empty = Laya routes by document language
@@ -88,7 +99,10 @@ with `source_limit>0` each document costs two Laya forward passes
 |---|---|---|
 | `sources` | source projects, as in the plain ensemble | required |
 | `limit` | option pool: how many merged candidates the choice question compares (and the cap on returned suggestions) | 20 |
-| `laya_weight` | weight of Laya's option probability in the final score | 0.25 |
+| `laya_weight` | weight of the Laya signal in the final score | 0.25 |
+| `noul_weight` | blend of the per-candidate noul P(true) with the choice option probability inside the Laya signal; 0 (default) asks no noul questions | 0.0 |
+| `noul_question_template` | instruction template of each per-candidate noul question (`{label}` = candidate label) | `Is this text about "{label}"?` |
+| `confidence_weight` | soft confidence modulation: the per-document `laya_weight` is scaled by `(1−c) + c·answer_confidence`; 0 (default) ignores confidence | 0.0 |
 | `threshold` | minimum score of returned suggestions, applied inside the backend | 0.0 (YAKE sources: 0.75 — see "The YAKE profile") |
 | `question_template` | the choice question's instruction text | "What is the text about?" |
 | `laya_model` | checkpoint | `multilingual` (empty value restores language-based auto-routing) |
@@ -124,6 +138,53 @@ discarded); blending lets one weak signal be rescued by the other.
 The 0.25 default is measured: it beat 0.5, 0.75 and 1.0 at every
 candidate-pool depth on a weak source, and for already-strong sources
 (where blending only hurts) it deviates least from the source ranking.
+
+### `noul_weight` — blending in per-subject noul answers
+
+```
+signal = noul_weight · P_noul(subject) + (1 − noul_weight) · P_choice(subject)
+final score = laya_weight · signal + (1 − laya_weight) · source score
+```
+
+With `noul_weight > 0` the backend adds one **noul** question per
+candidate ("Is this text about \"…\"?") to the same `predict()` call —
+Laya answers all questions of a call in a single forward pass, so the
+noul questions cost **no extra inference**, only question-head tokens
+(watch `laya_head_max_len` at large candidate pools). `noul_weight = 0`
+(the default) asks no noul questions and is exactly the choice-only
+pipeline; `noul_weight = 1` is the pure noul variant.
+
+The two primitives are complementary: choice probabilities are
+*comparative* (they sum to 1 over the pool, so they cannot distinguish
+"one good option among two" from "one good option among twenty"),
+while each noul P(true) is an *absolute* per-subject judgment. Blending
+them hedges the ~20-option ceiling of choice accuracy. Caveat from
+Laya's own docs: noul renders its options as fixed `false:`/`true:`
+labels, which can dominate the answer on the English checkpoint —
+prefer the multilingual checkpoint, and A/B against choice-only on
+your corpus before adopting a non-zero beta. `annif hyperopt` tunes
+`laya_weight` and `noul_weight` together (2-D) when `noul_weight > 0` is
+configured, re-combining the cached answers per trial.
+
+### `confidence_weight` — soft use of Laya's confidence
+
+```
+w_doc = laya_weight · ( (1 − confidence_weight) + confidence_weight · answer_confidence )
+final score = w_doc · signal + (1 − w_doc) · source score
+```
+
+Laya reports an `answer_confidence` per answer (the probability of the
+reported answer — the calibrated, abstention-grade field, unlike the
+option-count-dependent entropy-based `confidence`). With
+`confidence_weight > 0` the backend scales the per-document Laya weight
+by that confidence, so a low-confidence answer defers more to the
+source score. It is **soft only — nothing is ever filtered out**; a
+hard `min_confidence` gate was measured and removed (the shipped
+checkpoints are over-confident, so gating hurt: see "Measured
+results"). When the answer carries no `answer_confidence`, the highest
+option probability is used as a fallback. `confidence_weight = 0` (the
+default) ignores confidence entirely. `annif hyperopt` tunes it as an
+additional axis when `confidence_weight > 0` is configured.
 
 ### Per-document source gating (MoE-style, `source_limit`)
 
@@ -235,8 +296,11 @@ subjects include none of the candidates are skipped — Laya cannot learn
 from a question whose answer is not among the options — and training
 fails with `NotSupportedException` when no document yields a row.
 
-With `source_limit > 0` (and more than one source), each training row
-additionally carries the **source choice question** (`the_source`), so
+With `noul_weight > 0`, each training row additionally carries the **noul
+questions** (`noul_0`, `noul_1`, …), with gold P(true) = 1.0 for gold
+candidates and 0.0 for the rest. With `source_limit > 0` (and more than
+one source), each training row additionally carries the **source choice
+question** (`the_source`), so
 the fine-tuned checkpoint learns the routing it will be asked to do at
 suggest time. Its gold is derived, not asked: probability 1.0 for every
 source option whose own suggestions include a gold subject of the
@@ -305,7 +369,7 @@ the shape of each parameter's landscape:
 | command | tunes | method |
 |---|---|---|
 | `annif optimize` | `threshold` (and per-call output sizing) | exhaustive grid — the right tool for the threshold's cliff-shaped landscape |
-| `annif hyperopt` | `laya_weight`, at the configured limit and threshold | 1-D adaptive search over the smooth weight axis; trials re-combine cached answers (~75 ms each) |
+| `annif hyperopt` | `laya_weight` (plus `noul_weight` when `noul_weight > 0` and `confidence_weight` when `confidence_weight > 0` are configured), at the configured limit and threshold | adaptive search over the smooth weight axes; trials re-combine cached answers (~75 ms each) |
 
 Step by step, on a validation corpus distinct from your test corpus —
 values tuned on the test set overfit, which was observed repeatedly
@@ -361,6 +425,8 @@ what you tune them with:
 | `source_limit` | MoE gate (sources, per document) | 0 = off | manual (small integer space) — not auto-tuned |
 | `limit` | candidate pool (subjects) | 20 | per-call `-l`; `optimize` recommends |
 | `laya_weight` | rerank blend (subjects) | 0.25 | `annif hyperopt` (first axis) |
+| `noul_weight` | noul/choice blend inside the Laya signal | 0.0 = choice only | `annif hyperopt` (second axis, only when > 0) |
+| `confidence_weight` | soft answer_confidence modulation of the Laya weight | 0.0 = off | `annif hyperopt` (extra axis, only when > 0) |
 | `threshold` | output filter on the final score | 0.0 | `annif optimize` grid |
 
 **Reranking only** (`source_limit=0`, the default): the existing
